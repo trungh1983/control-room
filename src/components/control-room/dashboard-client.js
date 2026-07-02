@@ -1,6 +1,7 @@
 "use client";
 
 import { useEffect, useState } from "react";
+import { getDashboardRenderState } from "./dashboard-state.mjs";
 import styles from "./dashboard.module.css";
 
 const STATUS_CLASS_NAMES = {
@@ -11,17 +12,6 @@ const STATUS_CLASS_NAMES = {
   READY_FOR_MANUAL_MERGE: "statusMerge",
   WAITING_FOR_HUMAN_DECISION: "statusWaiting",
 };
-const EMPTY_CONTROL_ROOM_DATA = {
-  configured: true,
-  requiredEnv: "MYOFFICE_ROOT",
-  configurationCode: null,
-  configurationMessage: "",
-  generatedAt: null,
-  projects: [],
-  statusCounts: [],
-  tasks: [],
-};
-
 function formatDateTime(value) {
   if (!value) {
     return "Chưa có";
@@ -63,20 +53,28 @@ function getStatusClassName(status) {
 }
 
 export default function ControlRoomDashboard({ initialData = null }) {
-  const [data, setData] = useState(initialData ?? EMPTY_CONTROL_ROOM_DATA);
+  const [data, setData] = useState(initialData);
   const [selectedProject, setSelectedProject] = useState("all");
   const [selectedTaskId, setSelectedTaskId] = useState(initialData?.tasks[0]?.id ?? null);
   const [isInitialLoading, setIsInitialLoading] = useState(!initialData);
   const [isRefreshing, setIsRefreshing] = useState(false);
   const [refreshError, setRefreshError] = useState("");
-
-  const filteredTasks =
-    selectedProject === "all"
-      ? data.tasks
-      : data.tasks.filter((task) => task.project === selectedProject);
-
-  const selectedTask =
-    filteredTasks.find((task) => task.id === selectedTaskId) ?? filteredTasks[0] ?? null;
+  const {
+    data: resolvedData,
+    filteredTasks,
+    selectedTask,
+    showLoadingNotice,
+    hasBlockingRequestError,
+    showConfigurationNotice,
+    showTaskPanels,
+    showEmptyTaskList,
+  } = getDashboardRenderState({
+    data,
+    selectedProject,
+    selectedTaskId,
+    isInitialLoading,
+    requestError: refreshError,
+  });
 
   async function handleRefresh() {
     setIsRefreshing(true);
@@ -173,11 +171,11 @@ export default function ControlRoomDashboard({ initialData = null }) {
         </div>
         <div className={styles.heroMeta}>
           <span className={styles.heroMetaLabel}>Dữ liệu lúc</span>
-          <strong>{formatDateTime(data.generatedAt)}</strong>
+          <strong>{formatDateTime(resolvedData.generatedAt)}</strong>
         </div>
       </header>
 
-      {isInitialLoading ? (
+      {showLoadingNotice ? (
         <section className={styles.notice} role="status">
           <p>Loading Control Room data...</p>
         </section>
@@ -189,19 +187,21 @@ export default function ControlRoomDashboard({ initialData = null }) {
         </section>
       ) : null}
 
-      {!data.configured ? (
+      {showConfigurationNotice ? (
         <section className={styles.notice} role="status">
           <h2>Cần cấu hình nguồn dữ liệu</h2>
-          <p>{data.configurationMessage || "Dashboard chưa đọc được dữ liệu MyOffice."}</p>
           <p>
-            Biến môi trường bắt buộc: <code>{data.requiredEnv}</code>
+            {resolvedData.configurationMessage || "Dashboard chưa đọc được dữ liệu MyOffice."}
+          </p>
+          <p>
+            Biến môi trường bắt buộc: <code>{resolvedData.requiredEnv}</code>
           </p>
         </section>
       ) : null}
 
-      {data.statusCounts.length > 0 ? (
+      {resolvedData.statusCounts.length > 0 ? (
         <section className={styles.summarySection} aria-label="Tổng quan trạng thái">
-          {data.statusCounts.map((entry) => (
+          {resolvedData.statusCounts.map((entry) => (
             <article
               key={entry.status}
               className={`${styles.summaryCard} ${styles[getStatusClassName(entry.status)]}`}
@@ -226,10 +226,10 @@ export default function ControlRoomDashboard({ initialData = null }) {
                 <select
                   value={selectedProject}
                   onChange={(event) => setSelectedProject(event.target.value)}
-                  disabled={!data.configured || data.projects.length === 0}
+                  disabled={!resolvedData.configured || resolvedData.projects.length === 0}
                 >
                   <option value="all">Tất cả project</option>
-                  {data.projects.map((projectName) => (
+                  {resolvedData.projects.map((projectName) => (
                     <option key={projectName} value={projectName}>
                       {projectName}
                     </option>
@@ -247,16 +247,16 @@ export default function ControlRoomDashboard({ initialData = null }) {
             </div>
           </div>
 
-          {data.configured && filteredTasks.length === 0 ? (
+          {showTaskPanels && showEmptyTaskList ? (
             <div className={styles.emptyState}>
               <h3>Chưa có task để hiển thị</h3>
               <p>
-                {data.tasks.length === 0
+                {resolvedData.tasks.length === 0
                   ? "Thư mục state chưa có dữ liệu hợp lệ."
                   : "Không có task nào khớp project đang lọc."}
               </p>
             </div>
-          ) : (
+          ) : showTaskPanels ? (
             <ul className={styles.taskList}>
               {filteredTasks.map((task) => {
                 const isSelected = selectedTask?.id === task.id;
@@ -304,6 +304,23 @@ export default function ControlRoomDashboard({ initialData = null }) {
                 );
               })}
             </ul>
+          ) : (
+            <div className={styles.emptyState}>
+              <h3>
+                {hasBlockingRequestError
+                  ? "Chưa tải được dữ liệu"
+                  : showLoadingNotice
+                    ? "Đang tải dữ liệu"
+                    : "Cần cấu hình MYOFFICE_ROOT"}
+              </h3>
+              <p>
+                {hasBlockingRequestError
+                  ? "Control Room API chưa trả về dữ liệu hợp lệ."
+                  : showLoadingNotice
+                    ? "Danh sách task sẽ hiện ra sau khi request đầu tiên hoàn tất."
+                    : "Thiết lập MYOFFICE_ROOT để bắt đầu đọc state, events, reviews và runs."}
+              </p>
+            </div>
           )}
         </div>
 
@@ -315,7 +332,7 @@ export default function ControlRoomDashboard({ initialData = null }) {
             </div>
           </div>
 
-          {selectedTask ? (
+          {showTaskPanels && selectedTask ? (
             <div className={styles.detailLayout}>
               <div className={styles.detailSummary}>
                 <p className={styles.detailProject}>{selectedTask.project}</p>
@@ -379,8 +396,22 @@ export default function ControlRoomDashboard({ initialData = null }) {
             </div>
           ) : (
             <div className={styles.emptyState}>
-              <h3>Chưa có task được chọn</h3>
-              <p>Danh sách sẽ xuất hiện khi Control Room có state hợp lệ.</p>
+              <h3>
+                {hasBlockingRequestError
+                  ? "Chưa thể hiển thị chi tiết"
+                  : showLoadingNotice
+                    ? "Đang chờ dữ liệu task"
+                    : "Chưa có task được chọn"}
+              </h3>
+              <p>
+                {hasBlockingRequestError
+                  ? "Tải lại để nhận payload mới từ Control Room API."
+                  : showLoadingNotice
+                    ? "Khung chi tiết sẽ hiện sau khi request đầu tiên trả dữ liệu."
+                    : showConfigurationNotice
+                      ? "Danh sách sẽ xuất hiện khi Control Room đọc được dữ liệu MyOffice."
+                      : "Chọn một task từ danh sách bên trái để xem chi tiết."}
+              </p>
             </div>
           )}
         </aside>

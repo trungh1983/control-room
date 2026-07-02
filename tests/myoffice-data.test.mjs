@@ -391,6 +391,54 @@ test("redacts Windows paths with spaces and UNC paths without leaking suffixes",
   );
 });
 
+test("redacts unquoted POSIX absolute paths with spaces without leaking trailing segments", async (t) => {
+  const { readControlRoomData } = await loadDataModule();
+  const tempRoot = await mkdtemp(path.join(os.tmpdir(), "control-room-posix-redaction-"));
+
+  t.after(async () => {
+    await rm(tempRoot, { force: true, recursive: true });
+  });
+
+  const posixSensitivePath = "/Users/admin/My Office/secrets/deploy.key";
+
+  await writeTaskFixture(tempRoot, {
+    project: "project-alpha",
+    task: "task-secret",
+    status: "CODING",
+    updatedAt: "2026-07-02T14:00:00.000Z",
+    stateMessage: `State exported ${posixSensitivePath} for review.`,
+    events: [
+      {
+        time: "2026-07-02T14:30:00.000Z",
+        type: "CODER_FIX_FINISHED",
+        message: `Event referenced ${posixSensitivePath}`,
+      },
+    ],
+    reviewFiles: [
+      {
+        name: "review-round-1.md",
+        content: `# Review round 1\n\nInspect ${posixSensitivePath}`,
+      },
+    ],
+  });
+
+  const data = await readControlRoomData({ myofficeRoot: tempRoot });
+  const [task] = data.tasks;
+  const serialized = JSON.stringify(data);
+
+  assert.equal(task.latestMessage.includes(posixSensitivePath), false);
+  assert.equal(task.latestMessage.includes("Office/secrets/deploy.key"), false);
+  assert.equal(task.latestEvent.message.includes(posixSensitivePath), false);
+  assert.equal(task.latestEvent.message.includes("Office/secrets/deploy.key"), false);
+  assert.equal(task.latestReview.preview.includes(posixSensitivePath), false);
+  assert.equal(task.latestReview.preview.includes("Office/secrets/deploy.key"), false);
+  assert.equal(serialized.includes(posixSensitivePath), false);
+  assert.equal(serialized.includes("Office/secrets/deploy.key"), false);
+  assert.match(task.latestMessage, /REDACTED_PATH/i);
+  assert.match(task.latestEvent.message, /REDACTED_PATH/i);
+  assert.match(task.latestReview.preview, /REDACTED_PATH/i);
+});
+
 test("skips parseable state and event records that are missing required fields", async (t) => {
   const { readControlRoomData } = await loadDataModule();
   const tempRoot = await mkdtemp(path.join(os.tmpdir(), "control-room-schema-"));

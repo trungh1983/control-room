@@ -33,6 +33,8 @@ const WINDOWS_ABSOLUTE_PATH_PATTERN =
   /[A-Za-z]:[\\/](?:[^\\/\r\n"'`<>|]+[\\/])*[^\s\\/\r\n"'`<>|]+/g;
 const UNC_ABSOLUTE_PATH_PATTERN =
   /\\\\[^\\/\r\n"'`<>|]+[\\/](?:[^\\/\r\n"'`<>|]+[\\/])*[^\s\\/\r\n"'`<>|]+/g;
+const POSIX_FILE_PATH_WITH_SPACES_PATTERN =
+  /(?:^|(?<=[\s([{\n]))(\/(?:[^/\s"'`<>|]+(?: [^/\s"'`<>|]+)*\/)*[^/\s"'`<>|]+(?: [^/\s"'`<>|]+)*\.[^/\s"'`<>|]+)/g;
 const POSIX_ABSOLUTE_PATH_PATTERN =
   /(?:^|(?<=[\s([{\n]))(\/[^\s"'`<>|]+(?:\/[^\s"'`<>|]+)*)/g;
 
@@ -536,6 +538,10 @@ function sanitizePayloadText(value, rootPath) {
   sanitized = sanitized.replace(
     UNC_ABSOLUTE_PATH_PATTERN,
     (match) => sanitizeAbsolutePathMatch(match, rootPath),
+  );
+  sanitized = sanitized.replace(
+    POSIX_FILE_PATH_WITH_SPACES_PATTERN,
+    (_, candidate) => sanitizeAbsolutePathMatch(candidate, rootPath),
   );
   sanitized = sanitized.replace(
     POSIX_ABSOLUTE_PATH_PATTERN,
