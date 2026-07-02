@@ -24,7 +24,15 @@ const WELL_KNOWN_SECRET_PATTERNS = [
   /\bAKIA[0-9A-Z]{16}\b/g,
   /\bAIza[0-9A-Za-z\-_]{20,}\b/g,
 ];
-const WINDOWS_ABSOLUTE_PATH_PATTERN = /[A-Za-z]:[\\/][^\s"'`<>|]+/g;
+const QUOTED_ABSOLUTE_PATH_PATTERN = /(["'`])((?:[A-Za-z]:[\\/]|\\\\|\/)[^"'`\r\n<>|]+?)\1/g;
+const WINDOWS_FILE_PATH_WITH_SPACES_PATTERN =
+  /[A-Za-z]:[\\/](?:[^\\/\r\n"'`<>|]+[\\/])*[^\\/\r\n"'`<>|]*\.[^\s\\/\r\n"'`<>|]+/g;
+const UNC_FILE_PATH_WITH_SPACES_PATTERN =
+  /\\\\[^\\/\r\n"'`<>|]+[\\/](?:[^\\/\r\n"'`<>|]+[\\/])*[^\\/\r\n"'`<>|]*\.[^\s\\/\r\n"'`<>|]+/g;
+const WINDOWS_ABSOLUTE_PATH_PATTERN =
+  /[A-Za-z]:[\\/](?:[^\\/\r\n"'`<>|]+[\\/])*[^\s\\/\r\n"'`<>|]+/g;
+const UNC_ABSOLUTE_PATH_PATTERN =
+  /\\\\[^\\/\r\n"'`<>|]+[\\/](?:[^\\/\r\n"'`<>|]+[\\/])*[^\s\\/\r\n"'`<>|]+/g;
 const POSIX_ABSOLUTE_PATH_PATTERN =
   /(?:^|(?<=[\s([{\n]))(\/[^\s"'`<>|]+(?:\/[^\s"'`<>|]+)*)/g;
 
@@ -86,7 +94,7 @@ async function readControlRoomData(options = {}) {
       coderRound: stateRecord.coderRound,
       reviewRound: stateRecord.reviewRound,
       updatedAt: pickTaskUpdatedAt(stateRecord.updatedAt, recentEvents),
-      latestMessage: stateRecord.message || latestEvent?.message || "",
+      latestMessage: pickTaskLatestMessage(stateRecord, latestEvent),
       latestEvent,
       recentEvents,
       latestReview,
@@ -418,6 +426,18 @@ function pickTaskUpdatedAt(stateUpdatedAt, recentEvents) {
   ]);
 }
 
+function pickTaskLatestMessage(stateRecord, latestEvent) {
+  if (!latestEvent) {
+    return stateRecord.message || "";
+  }
+
+  if (toEpoch(latestEvent.time) > toEpoch(stateRecord.updatedAt)) {
+    return latestEvent.message || stateRecord.message || "";
+  }
+
+  return stateRecord.message || latestEvent.message || "";
+}
+
 function compareByUpdatedAtDesc(left, right) {
   const timeDelta = toEpoch(right.updatedAt) - toEpoch(left.updatedAt);
   if (timeDelta !== 0) {
@@ -495,7 +515,26 @@ function sanitizePayloadText(value, rootPath) {
   }
 
   sanitized = sanitized.replace(
+    QUOTED_ABSOLUTE_PATH_PATTERN,
+    (match, quote, candidate) => {
+      const replacement = toSanitizedPathLabel(candidate, rootPath);
+      return replacement ? `${quote}${replacement}${quote}` : match;
+    },
+  );
+  sanitized = sanitized.replace(
+    WINDOWS_FILE_PATH_WITH_SPACES_PATTERN,
+    (match) => sanitizeAbsolutePathMatch(match, rootPath),
+  );
+  sanitized = sanitized.replace(
+    UNC_FILE_PATH_WITH_SPACES_PATTERN,
+    (match) => sanitizeAbsolutePathMatch(match, rootPath),
+  );
+  sanitized = sanitized.replace(
     WINDOWS_ABSOLUTE_PATH_PATTERN,
+    (match) => sanitizeAbsolutePathMatch(match, rootPath),
+  );
+  sanitized = sanitized.replace(
+    UNC_ABSOLUTE_PATH_PATTERN,
     (match) => sanitizeAbsolutePathMatch(match, rootPath),
   );
   sanitized = sanitized.replace(
@@ -554,7 +593,7 @@ function toSanitizedPathLabel(candidate, rootPath) {
 }
 
 function detectPathStyle(value) {
-  if (/^[A-Za-z]:[\\/]/.test(value)) {
+  if (/^(?:[A-Za-z]:[\\/]|\\\\)/.test(value)) {
     return "win32";
   }
 
@@ -567,7 +606,7 @@ function detectPathStyle(value) {
 
 function normalizeAbsolutePath(value, style) {
   if (style === "win32") {
-    if (!/^[A-Za-z]:[\\/]/.test(value)) {
+    if (!/^(?:[A-Za-z]:[\\/]|\\\\)/.test(value)) {
       return null;
     }
 

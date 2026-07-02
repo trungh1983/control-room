@@ -1,6 +1,6 @@
 "use client";
 
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import styles from "./dashboard.module.css";
 
 const STATUS_CLASS_NAMES = {
@@ -10,6 +10,16 @@ const STATUS_CLASS_NAMES = {
   NEEDS_CHANGES: "statusChanges",
   READY_FOR_MANUAL_MERGE: "statusMerge",
   WAITING_FOR_HUMAN_DECISION: "statusWaiting",
+};
+const EMPTY_CONTROL_ROOM_DATA = {
+  configured: true,
+  requiredEnv: "MYOFFICE_ROOT",
+  configurationCode: null,
+  configurationMessage: "",
+  generatedAt: null,
+  projects: [],
+  statusCounts: [],
+  tasks: [],
 };
 
 function formatDateTime(value) {
@@ -52,10 +62,11 @@ function getStatusClassName(status) {
   return STATUS_CLASS_NAMES[status] ?? "statusDefault";
 }
 
-export default function ControlRoomDashboard({ initialData }) {
-  const [data, setData] = useState(initialData);
+export default function ControlRoomDashboard({ initialData = null }) {
+  const [data, setData] = useState(initialData ?? EMPTY_CONTROL_ROOM_DATA);
   const [selectedProject, setSelectedProject] = useState("all");
-  const [selectedTaskId, setSelectedTaskId] = useState(initialData.tasks[0]?.id ?? null);
+  const [selectedTaskId, setSelectedTaskId] = useState(initialData?.tasks[0]?.id ?? null);
+  const [isInitialLoading, setIsInitialLoading] = useState(!initialData);
   const [isRefreshing, setIsRefreshing] = useState(false);
   const [refreshError, setRefreshError] = useState("");
 
@@ -82,20 +93,73 @@ export default function ControlRoomDashboard({ initialData }) {
 
       const nextData = await response.json();
       setData(nextData);
-
-      if (selectedProject !== "all" && !nextData.projects.includes(selectedProject)) {
-        setSelectedProject("all");
-      }
-
-      if (!nextData.tasks.some((task) => task.id === selectedTaskId)) {
-        setSelectedTaskId(nextData.tasks[0]?.id ?? null);
-      }
+      setSelectedProject((currentProject) =>
+        currentProject !== "all" && !nextData.projects.includes(currentProject)
+          ? "all"
+          : currentProject,
+      );
+      setSelectedTaskId((currentTaskId) =>
+        nextData.tasks.some((task) => task.id === currentTaskId)
+          ? currentTaskId
+          : nextData.tasks[0]?.id ?? null,
+      );
     } catch {
-      setRefreshError("Không thể tải dữ liệu mới từ Control Room API.");
+      setRefreshError("Khong the tai du lieu moi tu Control Room API.");
     } finally {
       setIsRefreshing(false);
     }
   }
+
+  useEffect(() => {
+    if (initialData) {
+      return undefined;
+    }
+
+    let isCancelled = false;
+
+    async function loadInitialData() {
+      try {
+        const response = await fetch("/api/control-room", {
+          cache: "no-store",
+        });
+
+        if (!response.ok) {
+          throw new Error(`Request failed with ${response.status}`);
+        }
+
+        const nextData = await response.json();
+        if (isCancelled) {
+          return;
+        }
+
+        setData(nextData);
+        setSelectedProject((currentProject) =>
+          currentProject !== "all" && !nextData.projects.includes(currentProject)
+            ? "all"
+            : currentProject,
+        );
+        setSelectedTaskId((currentTaskId) =>
+          nextData.tasks.some((task) => task.id === currentTaskId)
+            ? currentTaskId
+            : nextData.tasks[0]?.id ?? null,
+        );
+      } catch {
+        if (!isCancelled) {
+          setRefreshError("Khong the tai du lieu moi tu Control Room API.");
+        }
+      } finally {
+        if (!isCancelled) {
+          setIsInitialLoading(false);
+        }
+      }
+    }
+
+    void loadInitialData();
+
+    return () => {
+      isCancelled = true;
+    };
+  }, [initialData]);
 
   return (
     <div className={styles.shell}>
@@ -112,6 +176,12 @@ export default function ControlRoomDashboard({ initialData }) {
           <strong>{formatDateTime(data.generatedAt)}</strong>
         </div>
       </header>
+
+      {isInitialLoading ? (
+        <section className={styles.notice} role="status">
+          <p>Loading Control Room data...</p>
+        </section>
+      ) : null}
 
       {refreshError ? (
         <section className={styles.notice} role="status">
@@ -195,6 +265,7 @@ export default function ControlRoomDashboard({ initialData }) {
                   <li key={task.id}>
                     <button
                       type="button"
+                      aria-pressed={isSelected}
                       className={`${styles.taskButton} ${isSelected ? styles.taskButtonActive : ""}`}
                       onClick={() => setSelectedTaskId(task.id)}
                     >

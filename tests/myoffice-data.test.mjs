@@ -37,7 +37,7 @@ test("reads a valid state file and latest review/run summaries", async () => {
   assert.equal(task.status, "CODING");
   assert.equal(task.coderRound, 2);
   assert.equal(task.reviewRound, 1);
-  assert.equal(task.latestMessage, "Coder is applying review feedback.");
+  assert.equal(task.latestMessage, "Coder finished fix round 2.");
   assert.match(task.latestReview.preview, /Review round 2/);
   assert.match(task.latestRun.preview, /Coder fix round 2/);
 });
@@ -238,6 +238,35 @@ test("sorts tasks and reports updatedAt from state/events instead of markdown fi
   assert.equal(data.tasks[1].updatedAt, "2026-07-02T09:30:00.000Z");
 });
 
+test("prefers the newest event message over an older state message", async (t) => {
+  const { readControlRoomData } = await loadDataModule();
+  const tempRoot = await mkdtemp(path.join(os.tmpdir(), "control-room-latest-message-"));
+
+  t.after(async () => {
+    await rm(tempRoot, { force: true, recursive: true });
+  });
+
+  await writeTaskFixture(tempRoot, {
+    project: "project-alpha",
+    task: "task-event-newer",
+    status: "REVIEWING",
+    updatedAt: "2026-07-02T10:00:00.000Z",
+    stateMessage: "State says review is still pending.",
+    events: [
+      {
+        time: "2026-07-02T10:45:00.000Z",
+        type: "REVIEW_STARTED",
+        message: "Event says review is now in progress.",
+      },
+    ],
+  });
+
+  const data = await readControlRoomData({ myofficeRoot: tempRoot });
+
+  assert.equal(data.tasks[0].latestMessage, "Event says review is now in progress.");
+  assert.equal(data.tasks[0].updatedAt, "2026-07-02T10:45:00.000Z");
+});
+
 test("redacts secrets and sensitive absolute paths from payload fields", async (t) => {
   const { readControlRoomData } = await loadDataModule();
   const tempRoot = await mkdtemp(path.join(os.tmpdir(), "control-room-redaction-"));
@@ -292,6 +321,74 @@ test("redacts secrets and sensitive absolute paths from payload fields", async (
   assert.match(task.latestEvent.message, /REDACTED/i);
   assert.match(task.latestReview.preview, /REDACTED/i);
   assert.match(task.latestRun.preview, /REDACTED/i);
+});
+
+test("redacts Windows paths with spaces and UNC paths without leaking suffixes", async (t) => {
+  const { readControlRoomData } = await loadDataModule();
+  const tempRoot = await mkdtemp(path.join(os.tmpdir(), "control-room-path-redaction-"));
+
+  t.after(async () => {
+    await rm(tempRoot, { force: true, recursive: true });
+  });
+
+  const windowsSensitivePath = String.raw`C:\Users\Admin\My Documents\secret.env`;
+  const uncSensitivePath = String.raw`\\corp-server\engineering share\prod secrets\deploy.key`;
+  const internalWindowsPath = path.win32.join(
+    tempRoot,
+    "runs",
+    "project-alpha",
+    "task-secret",
+    "nested folder",
+    "coder round 2.md",
+  );
+
+  await writeTaskFixture(tempRoot, {
+    project: "project-alpha",
+    task: "task-secret",
+    status: "CODING",
+    updatedAt: "2026-07-02T13:00:00.000Z",
+    stateMessage: `State read ${windowsSensitivePath} and ${internalWindowsPath}.`,
+    events: [
+      {
+        time: "2026-07-02T13:30:00.000Z",
+        type: "CODER_FIX_FINISHED",
+        message: `Event uploaded ${uncSensitivePath}`,
+      },
+    ],
+    reviewFiles: [
+      {
+        name: "review-round-1.md",
+        content: `# Review round 1\n\nInspect ${windowsSensitivePath}`,
+      },
+    ],
+    runFiles: [
+      {
+        name: "coder-round-1.md",
+        content: `# Coder round 1\n\nSaved ${uncSensitivePath}\n\nTrace ${internalWindowsPath}`,
+      },
+    ],
+  });
+
+  const data = await readControlRoomData({ myofficeRoot: tempRoot });
+  const [task] = data.tasks;
+  const serialized = JSON.stringify(data);
+
+  assert.equal(task.latestMessage.includes(windowsSensitivePath), false);
+  assert.equal(task.latestMessage.includes(String.raw`Documents\secret.env`), false);
+  assert.equal(task.latestReview.preview.includes(windowsSensitivePath), false);
+  assert.equal(task.latestReview.preview.includes(String.raw`Documents\secret.env`), false);
+  assert.equal(task.latestEvent.message.includes(uncSensitivePath), false);
+  assert.equal(task.latestEvent.message.includes(String.raw`prod secrets\deploy.key`), false);
+  assert.equal(task.latestRun.preview.includes(uncSensitivePath), false);
+  assert.equal(task.latestRun.preview.includes(String.raw`prod secrets\deploy.key`), false);
+  assert.equal(serialized.includes(internalWindowsPath), false);
+  assert.match(task.latestMessage, /REDACTED_PATH/i);
+  assert.match(task.latestEvent.message, /REDACTED_PATH/i);
+  assert.match(task.latestRun.preview, /REDACTED_PATH|MYOFFICE_ROOT/i);
+  assert.match(
+    serialized,
+    /MYOFFICE_ROOT\\\\runs\\\\project-alpha\\\\task-secret\\\\nested folder\\\\coder round 2\.md/,
+  );
 });
 
 test("skips parseable state and event records that are missing required fields", async (t) => {
