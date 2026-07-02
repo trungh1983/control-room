@@ -323,6 +323,55 @@ test("redacts secrets and sensitive absolute paths from payload fields", async (
   assert.match(task.latestRun.preview, /REDACTED/i);
 });
 
+test("redacts quoted and spaced secret assignments without leaking trailing fragments", async (t) => {
+  const { readControlRoomData } = await loadDataModule();
+  const tempRoot = await mkdtemp(path.join(os.tmpdir(), "control-room-secret-redaction-"));
+
+  t.after(async () => {
+    await rm(tempRoot, { force: true, recursive: true });
+  });
+
+  await writeTaskFixture(tempRoot, {
+    project: "project-alpha",
+    task: "task-secret-fragments",
+    status: "CODING",
+    updatedAt: "2026-07-02T12:45:00.000Z",
+    stateMessage: 'State stored password="hunter 2".',
+    events: [
+      {
+        time: "2026-07-02T12:50:00.000Z",
+        type: "CODER_FIX_FINISHED",
+        message: 'Event stored api_key: "super secret token".',
+      },
+    ],
+    reviewFiles: [
+      {
+        name: "review-round-1.md",
+        content: '# Review round 1\n\npassword="hunter 2"',
+      },
+    ],
+    runFiles: [
+      {
+        name: "coder-round-1.md",
+        content: '# Coder round 1\n\napi_key: "super secret token"',
+      },
+    ],
+  });
+
+  const data = await readControlRoomData({ myofficeRoot: tempRoot });
+  const [task] = data.tasks;
+  const serialized = JSON.stringify(data);
+
+  assert.equal(serialized.includes("hunter 2"), false);
+  assert.equal(serialized.includes("super secret token"), false);
+  assert.equal(serialized.includes("[REDACTED] 2"), false);
+  assert.equal(serialized.includes("[REDACTED] secret token"), false);
+  assert.match(task.latestReview.preview, /REDACTED/i);
+  assert.match(task.latestRun.preview, /REDACTED/i);
+  assert.match(task.latestMessage, /REDACTED/i);
+  assert.match(task.latestEvent.message, /REDACTED/i);
+});
+
 test("redacts Windows paths with spaces and UNC paths without leaking suffixes", async (t) => {
   const { readControlRoomData } = await loadDataModule();
   const tempRoot = await mkdtemp(path.join(os.tmpdir(), "control-room-path-redaction-"));
@@ -439,6 +488,48 @@ test("redacts unquoted POSIX absolute paths with spaces without leaking trailing
   assert.match(task.latestReview.preview, /REDACTED_PATH/i);
 });
 
+test("redacts unquoted POSIX absolute paths that follow assignment punctuation", async (t) => {
+  const { readControlRoomData } = await loadDataModule();
+  const tempRoot = await mkdtemp(path.join(os.tmpdir(), "control-room-posix-punctuation-"));
+
+  t.after(async () => {
+    await rm(tempRoot, { force: true, recursive: true });
+  });
+
+  const posixSensitivePath = "/Users/admin/My Office/secrets/deploy.key";
+
+  await writeTaskFixture(tempRoot, {
+    project: "project-alpha",
+    task: "task-secret-path",
+    status: "CODING",
+    updatedAt: "2026-07-02T15:00:00.000Z",
+    stateMessage: `State stored path=${posixSensitivePath}.`,
+    events: [
+      {
+        time: "2026-07-02T15:05:00.000Z",
+        type: "CODER_FIX_FINISHED",
+        message: `Event stored source:${posixSensitivePath}`,
+      },
+    ],
+    reviewFiles: [
+      {
+        name: "review-round-1.md",
+        content: `# Review round 1\n\npath=${posixSensitivePath}`,
+      },
+    ],
+  });
+
+  const data = await readControlRoomData({ myofficeRoot: tempRoot });
+  const [task] = data.tasks;
+  const serialized = JSON.stringify(data);
+
+  assert.equal(serialized.includes(posixSensitivePath), false);
+  assert.equal(serialized.includes("Office/secrets/deploy.key"), false);
+  assert.match(task.latestMessage, /REDACTED_PATH/i);
+  assert.match(task.latestEvent.message, /REDACTED_PATH/i);
+  assert.match(task.latestReview.preview, /REDACTED_PATH/i);
+});
+
 test("skips parseable state and event records that are missing required fields", async (t) => {
   const { readControlRoomData } = await loadDataModule();
   const tempRoot = await mkdtemp(path.join(os.tmpdir(), "control-room-schema-"));
@@ -488,6 +579,70 @@ test("skips parseable state and event records that are missing required fields",
     task.recentEvents.map((event) => event.type),
     ["CODER_STARTED"],
   );
+});
+
+test("skips state files replaced by outside-root symlinks after the initial file check", async (t) => {
+  const { readControlRoomData } = await loadDataModule();
+  const tempRoot = await mkdtemp(path.join(os.tmpdir(), "control-room-file-race-"));
+  const outsideRoot = await mkdtemp(path.join(os.tmpdir(), "control-room-file-race-outside-"));
+  const projectDir = path.join(tempRoot, "state", "project-alpha");
+  const stateFilePath = path.join(projectDir, "task-race.json");
+  const outsideStateFile = path.join(outsideRoot, "escaped.json");
+
+  t.after(async () => {
+    await rm(tempRoot, { force: true, recursive: true });
+    await rm(outsideRoot, { force: true, recursive: true });
+  });
+
+  await mkdir(projectDir, { recursive: true });
+  await writeFile(
+    stateFilePath,
+    JSON.stringify({
+      status: "CODING",
+      coder_round: 1,
+      review_round: 0,
+      message: "Safe state file that should never survive the swap.",
+      updated_at: "2026-07-02T16:00:00.000Z",
+    }),
+  );
+  await writeFile(
+    outsideStateFile,
+    JSON.stringify({
+      status: "READY_FOR_REVIEW",
+      coder_round: 3,
+      review_round: 2,
+      message: "This outside-root file must never be read.",
+      updated_at: "2026-07-02T16:05:00.000Z",
+    }),
+  );
+
+  try {
+    await assertFileSymlinkSupported(projectDir, outsideStateFile);
+  } catch (error) {
+    t.skip(`file symlink unavailable: ${error.code ?? error.message}`);
+    return;
+  }
+
+  const originalLstat = fsPromises.lstat;
+  let swapped = false;
+
+  fsPromises.lstat = async (targetPath, ...args) => {
+    const stats = await originalLstat(targetPath, ...args);
+    if (!swapped && path.resolve(String(targetPath)) === path.resolve(stateFilePath)) {
+      swapped = true;
+      await rm(stateFilePath, { force: true });
+      await symlink(outsideStateFile, stateFilePath, "file");
+    }
+
+    return stats;
+  };
+
+  t.after(() => {
+    fsPromises.lstat = originalLstat;
+  });
+
+  const data = await readControlRoomData({ myofficeRoot: tempRoot });
+  assert.deepEqual(data.tasks, []);
 });
 
 async function writeTaskFixture(
@@ -553,4 +708,10 @@ async function writeTaskFixture(
       await utimes(runPath, new Date(runFile.mtime), new Date(runFile.mtime));
     }
   }
+}
+
+async function assertFileSymlinkSupported(parentDir, targetPath) {
+  const probePath = path.join(parentDir, "symlink-probe.json");
+  await symlink(targetPath, probePath, "file");
+  await rm(probePath, { force: true });
 }

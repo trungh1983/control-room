@@ -11,6 +11,8 @@ const KNOWN_STATUSES = [
   "WAITING_FOR_HUMAN_DECISION",
 ];
 const PREVIEW_LIMIT = 1500;
+const SENSITIVE_QUOTED_ASSIGNMENT_PATTERN =
+  /\b([A-Z0-9_]*(?:API[_-]?KEY|TOKEN|SECRET|PASSWORD|PASSWD|ACCESS[_-]?KEY|PRIVATE[_-]?KEY)[A-Z0-9_]*)\b(\s*[:=]\s*)(?:"[^"\r\n]*"|'[^'\r\n]*'|`[^`\r\n]*`)/gi;
 const SENSITIVE_ASSIGNMENT_PATTERN =
   /\b([A-Z0-9_]*(?:API[_-]?KEY|TOKEN|SECRET|PASSWORD|PASSWD|ACCESS[_-]?KEY|PRIVATE[_-]?KEY)[A-Z0-9_]*)\b(\s*[:=]\s*)([^\s,;]+)/gi;
 const AUTHORIZATION_BEARER_PATTERN =
@@ -34,9 +36,9 @@ const WINDOWS_ABSOLUTE_PATH_PATTERN =
 const UNC_ABSOLUTE_PATH_PATTERN =
   /\\\\[^\\/\r\n"'`<>|]+[\\/](?:[^\\/\r\n"'`<>|]+[\\/])*[^\s\\/\r\n"'`<>|]+/g;
 const POSIX_FILE_PATH_WITH_SPACES_PATTERN =
-  /(?:^|(?<=[\s([{\n]))(\/(?:[^/\s"'`<>|]+(?: [^/\s"'`<>|]+)*\/)*[^/\s"'`<>|]+(?: [^/\s"'`<>|]+)*\.[^/\s"'`<>|]+)/g;
+  /(?:^|(?<=[\s([{\n:=]))(\/(?:[^/\s"'`<>|]+(?: [^/\s"'`<>|]+)*\/)*[^/\s"'`<>|]+(?: [^/\s"'`<>|]+)*\.[^/\s"'`<>|]+)/g;
 const POSIX_ABSOLUTE_PATH_PATTERN =
-  /(?:^|(?<=[\s([{\n]))(\/[^\s"'`<>|]+(?:\/[^\s"'`<>|]+)*)/g;
+  /(?:^|(?<=[\s([{\n:=]))(\/[^\s"'`<>|]+(?:\/[^\s"'`<>|]+)*)/g;
 
 async function readControlRoomData(options = {}) {
   const generatedAt = new Date().toISOString();
@@ -62,17 +64,19 @@ async function readControlRoomData(options = {}) {
   const reviewsRoot = path.join(rootPath, "reviews");
   const runsRoot = path.join(rootPath, "runs");
 
-  const stateRecords = await readStateRecords(stateRoot, sanitizeText);
+  const stateRecords = await readStateRecords(rootPath, stateRoot, sanitizeText);
   const tasks = [];
 
   for (const stateRecord of stateRecords) {
     const recentEvents = await readEvents(
+      rootPath,
       eventsRoot,
       stateRecord.project,
       stateRecord.task,
       sanitizeText,
     );
     const latestReview = await readLatestMarkdownPreview(
+      rootPath,
       reviewsRoot,
       stateRecord.project,
       stateRecord.task,
@@ -80,6 +84,7 @@ async function readControlRoomData(options = {}) {
       sanitizeText,
     );
     const latestRun = await readLatestMarkdownPreview(
+      rootPath,
       runsRoot,
       stateRecord.project,
       stateRecord.task,
@@ -167,32 +172,36 @@ async function resolveMyOfficeRoot(myofficeRoot) {
     };
   }
 
-  return { ok: true, path: absoluteRoot };
+  try {
+    return { ok: true, path: await fs.realpath(absoluteRoot) };
+  } catch {
+    return { ok: true, path: absoluteRoot };
+  }
 }
 
-async function readStateRecords(stateRoot, sanitizeText) {
-  const projectNames = await readDirectoryNames(stateRoot);
+async function readStateRecords(rootPath, stateRoot, sanitizeText) {
+  const projectNames = await readDirectoryNames(rootPath, stateRoot);
   const stateRecords = [];
 
   for (const projectName of projectNames) {
     const projectDir = path.join(stateRoot, projectName);
-    if (!(await isSafeDirectory(projectDir))) {
+    if (!(await isSafeDirectory(rootPath, projectDir))) {
       continue;
     }
 
-    const fileNames = await readDirectoryNames(projectDir);
+    const fileNames = await readDirectoryNames(rootPath, projectDir);
     for (const fileName of fileNames) {
       if (path.extname(fileName).toLowerCase() !== ".json") {
         continue;
       }
 
       const filePath = path.join(projectDir, fileName);
-      if (!(await isSafeFile(filePath))) {
+      if (!(await isSafeFile(rootPath, filePath))) {
         continue;
       }
 
       const normalizedRecord = normalizeStateRecord(
-        await readJsonFile(filePath),
+        await readJsonFile(rootPath, filePath),
         projectName,
         path.basename(fileName, ".json"),
         sanitizeText,
@@ -206,13 +215,13 @@ async function readStateRecords(stateRoot, sanitizeText) {
   return stateRecords;
 }
 
-async function readEvents(eventsRoot, projectName, taskName, sanitizeText) {
+async function readEvents(rootPath, eventsRoot, projectName, taskName, sanitizeText) {
   const filePath = path.join(eventsRoot, projectName, `${taskName}.jsonl`);
-  if (!(await isSafeFile(filePath))) {
+  if (!(await isSafeFile(rootPath, filePath))) {
     return [];
   }
 
-  const rawContent = await readTextFile(filePath);
+  const rawContent = await readTextFile(rootPath, filePath);
   if (typeof rawContent !== "string") {
     return [];
   }
@@ -230,6 +239,7 @@ async function readEvents(eventsRoot, projectName, taskName, sanitizeText) {
 }
 
 async function readLatestMarkdownPreview(
+  rootPath,
   rootDir,
   projectName,
   taskName,
@@ -237,11 +247,11 @@ async function readLatestMarkdownPreview(
   sanitizeText,
 ) {
   const taskDir = path.join(rootDir, projectName, taskName);
-  if (!(await isSafeDirectory(taskDir))) {
+  if (!(await isSafeDirectory(rootPath, taskDir))) {
     return null;
   }
 
-  const fileNames = await readDirectoryNames(taskDir);
+  const fileNames = await readDirectoryNames(rootPath, taskDir);
   const markdownFiles = [];
 
   for (const fileName of fileNames) {
@@ -250,11 +260,15 @@ async function readLatestMarkdownPreview(
     }
 
     const filePath = path.join(taskDir, fileName);
-    if (!(await isSafeFile(filePath))) {
+    if (!(await isSafeFile(rootPath, filePath))) {
       continue;
     }
 
-    const markdownFile = await readMarkdownFileMetadata(filePath, fileName);
+    const markdownFile = await readMarkdownFileMetadata(
+      rootPath,
+      filePath,
+      fileName,
+    );
     if (markdownFile) {
       markdownFiles.push(markdownFile);
     }
@@ -263,7 +277,7 @@ async function readLatestMarkdownPreview(
   markdownFiles.sort(compareMarkdownFiles);
 
   for (const markdownFile of markdownFiles) {
-    const rawContent = await readTextFile(markdownFile.filePath);
+    const rawContent = await readTextFile(rootPath, markdownFile.filePath);
     if (typeof rawContent !== "string") {
       continue;
     }
@@ -278,34 +292,29 @@ async function readLatestMarkdownPreview(
   return null;
 }
 
-async function readDirectoryNames(dirPath) {
+async function readDirectoryNames(rootPath, dirPath) {
+  const safeDirectory = await inspectContainedPath(rootPath, dirPath, "directory");
+  if (!safeDirectory) {
+    return [];
+  }
+
   try {
-    return await fs.readdir(dirPath);
+    return await fs.readdir(safeDirectory.realPath);
   } catch {
     return [];
   }
 }
 
-async function isSafeDirectory(targetPath) {
-  try {
-    const stats = await fs.lstat(targetPath);
-    return stats.isDirectory() && !stats.isSymbolicLink();
-  } catch {
-    return false;
-  }
+async function isSafeDirectory(rootPath, targetPath) {
+  return Boolean(await inspectContainedPath(rootPath, targetPath, "directory"));
 }
 
-async function isSafeFile(targetPath) {
-  try {
-    const stats = await fs.lstat(targetPath);
-    return stats.isFile() && !stats.isSymbolicLink();
-  } catch {
-    return false;
-  }
+async function isSafeFile(rootPath, targetPath) {
+  return Boolean(await inspectContainedPath(rootPath, targetPath, "file"));
 }
 
-async function readJsonFile(filePath) {
-  const rawContent = await readTextFile(filePath);
+async function readJsonFile(rootPath, filePath) {
+  const rawContent = await readTextFile(rootPath, filePath);
   if (typeof rawContent !== "string") {
     return null;
   }
@@ -313,17 +322,27 @@ async function readJsonFile(filePath) {
   return safelyParseJson(rawContent);
 }
 
-async function readTextFile(filePath) {
+async function readTextFile(rootPath, filePath) {
+  const safeFile = await inspectContainedPath(rootPath, filePath, "file");
+  if (!safeFile) {
+    return null;
+  }
+
   try {
-    return await fs.readFile(filePath, "utf8");
+    return await fs.readFile(safeFile.realPath, "utf8");
   } catch {
     return null;
   }
 }
 
-async function readMarkdownFileMetadata(filePath, fileName) {
+async function readMarkdownFileMetadata(rootPath, filePath, fileName) {
+  const safeFile = await inspectContainedPath(rootPath, filePath, "file");
+  if (!safeFile) {
+    return null;
+  }
+
   try {
-    const stats = await fs.stat(filePath);
+    const stats = await fs.stat(safeFile.realPath);
     return {
       fileName,
       filePath,
@@ -333,6 +352,56 @@ async function readMarkdownFileMetadata(filePath, fileName) {
   } catch {
     return null;
   }
+}
+
+async function inspectContainedPath(rootPath, targetPath, expectedType) {
+  const absoluteTarget = path.resolve(targetPath);
+  if (!isPathWithinRoot(rootPath, absoluteTarget)) {
+    return null;
+  }
+
+  try {
+    const stats = await fs.lstat(absoluteTarget);
+    if (stats.isSymbolicLink()) {
+      return null;
+    }
+
+    if (!matchesExpectedType(stats, expectedType)) {
+      return null;
+    }
+
+    const realPath = await fs.realpath(absoluteTarget);
+    if (!isPathWithinRoot(rootPath, realPath)) {
+      return null;
+    }
+
+    return {
+      path: absoluteTarget,
+      realPath,
+    };
+  } catch {
+    return null;
+  }
+}
+
+function matchesExpectedType(stats, expectedType) {
+  if (expectedType === "directory") {
+    return stats.isDirectory();
+  }
+
+  if (expectedType === "file") {
+    return stats.isFile();
+  }
+
+  return false;
+}
+
+function isPathWithinRoot(rootPath, candidatePath) {
+  const relativePath = path.relative(rootPath, candidatePath);
+  return (
+    relativePath === "" ||
+    (!relativePath.startsWith("..") && !path.isAbsolute(relativePath))
+  );
 }
 
 function safelyParseJson(rawContent) {
@@ -506,6 +575,10 @@ function sanitizePayloadText(value, rootPath) {
   sanitized = sanitized.replace(
     AUTHORIZATION_BEARER_PATTERN,
     "$1[REDACTED]",
+  );
+  sanitized = sanitized.replace(
+    SENSITIVE_QUOTED_ASSIGNMENT_PATTERN,
+    "$1$2[REDACTED]",
   );
   sanitized = sanitized.replace(
     SENSITIVE_ASSIGNMENT_PATTERN,
