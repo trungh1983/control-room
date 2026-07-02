@@ -61,12 +61,7 @@ async function readControlRoomData(options = {}) {
       status: stateRecord.status,
       coderRound: stateRecord.coderRound,
       reviewRound: stateRecord.reviewRound,
-      updatedAt: pickLatestTimestamp([
-        stateRecord.updatedAt,
-        latestEvent?.time,
-        latestReview?.updatedAt,
-        latestRun?.updatedAt,
-      ]),
+      updatedAt: pickTaskUpdatedAt(stateRecord.updatedAt, recentEvents),
       latestMessage: stateRecord.message || latestEvent?.message || "",
       latestEvent,
       recentEvents,
@@ -229,32 +224,28 @@ async function readLatestMarkdownPreview(rootDir, projectName, taskName, preview
       continue;
     }
 
-    const stats = await fs.stat(filePath);
-    markdownFiles.push({
-      fileName,
-      filePath,
-      updatedAt: stats.mtime.toISOString(),
-      round: extractRound(fileName),
-    });
+    const markdownFile = await readMarkdownFileMetadata(filePath, fileName);
+    if (markdownFile) {
+      markdownFiles.push(markdownFile);
+    }
   }
 
   markdownFiles.sort(compareMarkdownFiles);
 
-  const latestFile = markdownFiles[0];
-  if (!latestFile) {
-    return null;
+  for (const markdownFile of markdownFiles) {
+    const rawContent = await readTextFile(markdownFile.filePath);
+    if (typeof rawContent !== "string") {
+      continue;
+    }
+
+    return {
+      label: markdownFile.fileName,
+      updatedAt: markdownFile.updatedAt,
+      preview: createPreview(rawContent, previewLength),
+    };
   }
 
-  const rawContent = await readTextFile(latestFile.filePath);
-  if (typeof rawContent !== "string") {
-    return null;
-  }
-
-  return {
-    label: latestFile.fileName,
-    updatedAt: latestFile.updatedAt,
-    preview: createPreview(rawContent, previewLength),
-  };
+  return null;
 }
 
 async function readDirectoryNames(dirPath) {
@@ -300,6 +291,20 @@ async function readTextFile(filePath) {
   }
 }
 
+async function readMarkdownFileMetadata(filePath, fileName) {
+  try {
+    const stats = await fs.stat(filePath);
+    return {
+      fileName,
+      filePath,
+      updatedAt: stats.mtime.toISOString(),
+      round: extractRound(fileName),
+    };
+  } catch {
+    return null;
+  }
+}
+
 function safelyParseJson(rawContent) {
   try {
     return JSON.parse(rawContent);
@@ -336,6 +341,13 @@ function pickLatestTimestamp(values) {
   }
 
   return validValues.sort((left, right) => toEpoch(right) - toEpoch(left))[0];
+}
+
+function pickTaskUpdatedAt(stateUpdatedAt, recentEvents) {
+  return pickLatestTimestamp([
+    stateUpdatedAt,
+    ...recentEvents.map((event) => event.time),
+  ]);
 }
 
 function compareByUpdatedAtDesc(left, right) {
