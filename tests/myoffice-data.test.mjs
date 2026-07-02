@@ -93,24 +93,34 @@ test("skips markdown previews that disappear during stat and falls back to older
 
 test("falls back to older markdown previews when the latest file disappears before read", async (t) => {
   const { readControlRoomData } = await loadDataModule();
-  const originalReadFile = fsPromises.readFile;
+  const originalOpen = fsPromises.open;
 
-  fsPromises.readFile = async (filePath, ...args) => {
+  fsPromises.open = async (filePath, ...args) => {
     const normalizedPath = String(filePath).replace(/\\/g, "/");
     if (
       normalizedPath.endsWith("/review-round-2.md") ||
       normalizedPath.endsWith("/coder-fix-round-2.md")
     ) {
-      const error = new Error("ENOENT");
-      error.code = "ENOENT";
-      throw error;
+      const handle = await originalOpen(filePath, ...args);
+      return {
+        get fd() {
+          return handle.fd;
+        },
+        stat: (...innerArgs) => handle.stat(...innerArgs),
+        close: (...innerArgs) => handle.close(...innerArgs),
+        readFile: async () => {
+          const error = new Error("ENOENT");
+          error.code = "ENOENT";
+          throw error;
+        },
+      };
     }
 
-    return originalReadFile(filePath, ...args);
+    return originalOpen(filePath, ...args);
   };
 
   t.after(() => {
-    fsPromises.readFile = originalReadFile;
+    fsPromises.open = originalOpen;
   });
 
   const data = await readControlRoomData({ myofficeRoot: fixtureRoot });
@@ -488,6 +498,54 @@ test("redacts unquoted POSIX absolute paths with spaces without leaking trailing
   assert.match(task.latestReview.preview, /REDACTED_PATH/i);
 });
 
+test("redacts unquoted POSIX directory paths with spaces and no extension", async (t) => {
+  const { readControlRoomData } = await loadDataModule();
+  const tempRoot = await mkdtemp(path.join(os.tmpdir(), "control-room-posix-directory-"));
+
+  t.after(async () => {
+    await rm(tempRoot, { force: true, recursive: true });
+  });
+
+  const posixSensitivePath = "/Users/admin/My Office/secrets";
+
+  await writeTaskFixture(tempRoot, {
+    project: "project-alpha",
+    task: "task-secret-directory",
+    status: "CODING",
+    updatedAt: "2026-07-02T14:40:00.000Z",
+    stateMessage: `State exported ${posixSensitivePath} for review.`,
+    events: [
+      {
+        time: "2026-07-02T14:45:00.000Z",
+        type: "CODER_FIX_FINISHED",
+        message: `Event referenced ${posixSensitivePath}`,
+      },
+    ],
+    reviewFiles: [
+      {
+        name: "review-round-1.md",
+        content: `# Review round 1\n\nInspect ${posixSensitivePath}`,
+      },
+    ],
+  });
+
+  const data = await readControlRoomData({ myofficeRoot: tempRoot });
+  const [task] = data.tasks;
+  const serialized = JSON.stringify(data);
+
+  assert.equal(task.latestMessage.includes(posixSensitivePath), false);
+  assert.equal(task.latestMessage.includes("Office/secrets"), false);
+  assert.equal(task.latestEvent.message.includes(posixSensitivePath), false);
+  assert.equal(task.latestEvent.message.includes("Office/secrets"), false);
+  assert.equal(task.latestReview.preview.includes(posixSensitivePath), false);
+  assert.equal(task.latestReview.preview.includes("Office/secrets"), false);
+  assert.equal(serialized.includes(posixSensitivePath), false);
+  assert.equal(serialized.includes("Office/secrets"), false);
+  assert.match(task.latestMessage, /REDACTED_PATH/i);
+  assert.match(task.latestEvent.message, /REDACTED_PATH/i);
+  assert.match(task.latestReview.preview, /REDACTED_PATH/i);
+});
+
 test("redacts unquoted POSIX absolute paths that follow assignment punctuation", async (t) => {
   const { readControlRoomData } = await loadDataModule();
   const tempRoot = await mkdtemp(path.join(os.tmpdir(), "control-room-posix-punctuation-"));
@@ -578,6 +636,76 @@ test("skips parseable state and event records that are missing required fields",
   assert.deepEqual(
     task.recentEvents.map((event) => event.type),
     ["CODER_STARTED"],
+  );
+});
+
+test("does not trust path-based reads after containment checks finish", async (t) => {
+  const { readControlRoomData } = await loadDataModule();
+  const tempRoot = await mkdtemp(path.join(os.tmpdir(), "control-room-post-realpath-race-"));
+  const projectDir = path.join(tempRoot, "state", "project-alpha");
+  const stateFilePath = path.join(projectDir, "task-race.json");
+  const originalRealpath = fsPromises.realpath;
+  const originalReadFile = fsPromises.readFile;
+  let swappedAfterRealpath = false;
+
+  t.after(async () => {
+    fsPromises.realpath = originalRealpath;
+    fsPromises.readFile = originalReadFile;
+    await rm(tempRoot, { force: true, recursive: true });
+  });
+
+  await mkdir(projectDir, { recursive: true });
+  await writeFile(
+    stateFilePath,
+    JSON.stringify({
+      status: "CODING",
+      coder_round: 1,
+      review_round: 0,
+      message: "Safe state file should win.",
+      updated_at: "2026-07-02T16:00:00.000Z",
+    }),
+  );
+
+  fsPromises.realpath = async (targetPath, ...args) => {
+    const resolvedPath = await originalRealpath(targetPath, ...args);
+    if (!swappedAfterRealpath && path.resolve(String(targetPath)) === path.resolve(stateFilePath)) {
+      swappedAfterRealpath = true;
+    }
+
+    return resolvedPath;
+  };
+
+  fsPromises.readFile = async (targetPath, ...args) => {
+    if (swappedAfterRealpath && path.resolve(String(targetPath)) === path.resolve(stateFilePath)) {
+      return JSON.stringify({
+        status: "READY_FOR_REVIEW",
+        coder_round: 9,
+        review_round: 4,
+        message: "OUTSIDE_ROOT_CONTENT",
+        updated_at: "2026-07-02T16:05:00.000Z",
+      });
+    }
+
+    return originalReadFile(targetPath, ...args);
+  };
+
+  const data = await readControlRoomData({ myofficeRoot: tempRoot });
+
+  assert.deepEqual(
+    data.tasks.map((task) => ({
+      status: task.status,
+      coderRound: task.coderRound,
+      reviewRound: task.reviewRound,
+      latestMessage: task.latestMessage,
+    })),
+    [
+      {
+        status: "CODING",
+        coderRound: 1,
+        reviewRound: 0,
+        latestMessage: "Safe state file should win.",
+      },
+    ],
   );
 });
 

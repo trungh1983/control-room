@@ -35,10 +35,11 @@ const WINDOWS_ABSOLUTE_PATH_PATTERN =
   /[A-Za-z]:[\\/](?:[^\\/\r\n"'`<>|]+[\\/])*[^\s\\/\r\n"'`<>|]+/g;
 const UNC_ABSOLUTE_PATH_PATTERN =
   /\\\\[^\\/\r\n"'`<>|]+[\\/](?:[^\\/\r\n"'`<>|]+[\\/])*[^\s\\/\r\n"'`<>|]+/g;
-const POSIX_FILE_PATH_WITH_SPACES_PATTERN =
-  /(?:^|(?<=[\s([{\n:=]))(\/(?:[^/\s"'`<>|]+(?: [^/\s"'`<>|]+)*\/)*[^/\s"'`<>|]+(?: [^/\s"'`<>|]+)*\.[^/\s"'`<>|]+)/g;
-const POSIX_ABSOLUTE_PATH_PATTERN =
-  /(?:^|(?<=[\s([{\n:=]))(\/[^\s"'`<>|]+(?:\/[^\s"'`<>|]+)*)/g;
+const POSIX_PATH_SEGMENT_PATTERN = `[^/\\s"'\\\`<>|]+(?: [^/\\s"'\\\`<>|]+)*`;
+const POSIX_ABSOLUTE_PATH_PATTERN = new RegExp(
+  `(?:^|(?<=[\\s([{\\n:=]))(\\/(?:${POSIX_PATH_SEGMENT_PATTERN}\\/)*${POSIX_PATH_SEGMENT_PATTERN})`,
+  "g",
+);
 
 async function readControlRoomData(options = {}) {
   const generatedAt = new Date().toISOString();
@@ -283,7 +284,7 @@ async function readLatestMarkdownPreview(
     }
 
     return {
-      label: markdownFile.fileName,
+      label: sanitizeText(markdownFile.fileName),
       updatedAt: markdownFile.updatedAt,
       preview: createPreview(sanitizeText(rawContent), previewLength),
     };
@@ -293,15 +294,28 @@ async function readLatestMarkdownPreview(
 }
 
 async function readDirectoryNames(rootPath, dirPath) {
-  const safeDirectory = await inspectContainedPath(rootPath, dirPath, "directory");
-  if (!safeDirectory) {
+  const openedDirectory = await openValidatedPathHandle(
+    rootPath,
+    dirPath,
+    "directory",
+  );
+  if (!openedDirectory) {
     return [];
   }
 
   try {
-    return await fs.readdir(safeDirectory.realPath);
+    const fileNames = await fs.readdir(openedDirectory.path);
+    const revalidatedDirectory = await validateHandleTargetPath(
+      rootPath,
+      openedDirectory.path,
+      "directory",
+      openedDirectory.stats,
+    );
+    return revalidatedDirectory ? fileNames : [];
   } catch {
     return [];
+  } finally {
+    await closeFileHandleQuietly(openedDirectory.handle);
   }
 }
 
@@ -323,31 +337,101 @@ async function readJsonFile(rootPath, filePath) {
 }
 
 async function readTextFile(rootPath, filePath) {
-  const safeFile = await inspectContainedPath(rootPath, filePath, "file");
-  if (!safeFile) {
+  const openedFile = await openValidatedPathHandle(rootPath, filePath, "file");
+  if (!openedFile) {
     return null;
   }
 
   try {
-    return await fs.readFile(safeFile.realPath, "utf8");
+    return await openedFile.handle.readFile({ encoding: "utf8" });
   } catch {
     return null;
+  } finally {
+    await closeFileHandleQuietly(openedFile.handle);
   }
 }
 
 async function readMarkdownFileMetadata(rootPath, filePath, fileName) {
-  const safeFile = await inspectContainedPath(rootPath, filePath, "file");
-  if (!safeFile) {
+  const openedFile = await openValidatedPathHandle(rootPath, filePath, "file");
+  if (!openedFile) {
     return null;
   }
 
   try {
-    const stats = await fs.stat(safeFile.realPath);
     return {
       fileName,
       filePath,
-      updatedAt: stats.mtime.toISOString(),
+      updatedAt: openedFile.stats.mtime.toISOString(),
       round: extractRound(fileName),
+    };
+  } catch {
+    return null;
+  } finally {
+    await closeFileHandleQuietly(openedFile.handle);
+  }
+}
+
+async function openValidatedPathHandle(rootPath, targetPath, expectedType) {
+  const absoluteTarget = path.resolve(targetPath);
+  if (!isPathWithinRoot(rootPath, absoluteTarget)) {
+    return null;
+  }
+
+  let handle = null;
+  let keepHandleOpen = false;
+
+  try {
+    handle = await fs.open(absoluteTarget, "r");
+    const handleStats = await handle.stat();
+    if (!matchesExpectedType(handleStats, expectedType)) {
+      return null;
+    }
+
+    const validatedTarget = await validateHandleTargetPath(
+      rootPath,
+      absoluteTarget,
+      expectedType,
+      handleStats,
+    );
+    if (!validatedTarget) {
+      return null;
+    }
+
+    keepHandleOpen = true;
+    return {
+      handle,
+      path: absoluteTarget,
+      realPath: validatedTarget.realPath,
+      stats: handleStats,
+    };
+  } catch {
+    return null;
+  } finally {
+    if (handle && handle.fd !== -1 && !keepHandleOpen) {
+      await closeFileHandleQuietly(handle);
+    }
+  }
+}
+
+async function validateHandleTargetPath(rootPath, targetPath, expectedType, handleStats) {
+  try {
+    const realPath = await fs.realpath(targetPath);
+    if (!isPathWithinRoot(rootPath, realPath)) {
+      return null;
+    }
+
+    const currentStats = await fs.stat(targetPath);
+    if (!matchesExpectedType(currentStats, expectedType)) {
+      return null;
+    }
+
+    if (!hasSameFileIdentity(handleStats, currentStats)) {
+      return null;
+    }
+
+    return {
+      realPath,
+      stats: currentStats,
     };
   } catch {
     return null;
@@ -613,10 +697,6 @@ function sanitizePayloadText(value, rootPath) {
     (match) => sanitizeAbsolutePathMatch(match, rootPath),
   );
   sanitized = sanitized.replace(
-    POSIX_FILE_PATH_WITH_SPACES_PATTERN,
-    (_, candidate) => sanitizeAbsolutePathMatch(candidate, rootPath),
-  );
-  sanitized = sanitized.replace(
     POSIX_ABSOLUTE_PATH_PATTERN,
     (_, candidate) => sanitizeAbsolutePathMatch(candidate, rootPath),
   );
@@ -697,6 +777,41 @@ function normalizeAbsolutePath(value, style) {
   }
 
   return path.posix.normalize(value);
+}
+
+function hasSameFileIdentity(leftStats, rightStats) {
+  const leftInode = normalizeComparableNumber(leftStats?.ino);
+  const rightInode = normalizeComparableNumber(rightStats?.ino);
+  if (leftInode !== null && rightInode !== null) {
+    return leftInode === rightInode;
+  }
+
+  return (
+    leftStats?.mode === rightStats?.mode &&
+    leftStats?.size === rightStats?.size &&
+    leftStats?.mtimeMs === rightStats?.mtimeMs &&
+    leftStats?.ctimeMs === rightStats?.ctimeMs
+  );
+}
+
+function normalizeComparableNumber(value) {
+  if (typeof value === "bigint") {
+    return value;
+  }
+
+  if (typeof value === "number" && Number.isSafeInteger(value) && value >= 0) {
+    return BigInt(value);
+  }
+
+  return null;
+}
+
+async function closeFileHandleQuietly(handle) {
+  try {
+    await handle.close();
+  } catch {
+    // Ignore close failures while unwinding filesystem races.
+  }
 }
 
 function uniqueSorted(values) {
