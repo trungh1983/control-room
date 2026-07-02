@@ -1,0 +1,9 @@
+{
+  "project": "project-alpha",
+  "task": "task-live",
+  "status": "CODING",
+  "coder_round": 2,
+  "review_round": 1,
+  "message": "Coder is applying review feedback.",
+  "updated_at": "2026-07-02T10:15:00.000Z"
+}

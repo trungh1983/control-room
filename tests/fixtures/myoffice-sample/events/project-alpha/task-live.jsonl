@@ -1,0 +1,4 @@
+{"time":"2026-07-02T10:00:00.000Z","project":"project-alpha","task":"task-live","type":"REVIEW_STARTED","message":"Review started."}
+this is not valid json
+{"time":"2026-07-02T10:30:00.000Z","project":"project-alpha","task":"task-live","type":"CODER_FIX_FINISHED","message":"Coder finished fix round 2."}
+{"time":"2026-07-02T09:00:00.000Z","project":"project-alpha","task":"task-live","type":"CODER_STARTED","message":"Coder started."}
