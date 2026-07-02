@@ -11,6 +11,22 @@ const KNOWN_STATUSES = [
   "WAITING_FOR_HUMAN_DECISION",
 ];
 const PREVIEW_LIMIT = 1500;
+const SENSITIVE_ASSIGNMENT_PATTERN =
+  /\b([A-Z0-9_]*(?:API[_-]?KEY|TOKEN|SECRET|PASSWORD|PASSWD|ACCESS[_-]?KEY|PRIVATE[_-]?KEY)[A-Z0-9_]*)\b(\s*[:=]\s*)([^\s,;]+)/gi;
+const AUTHORIZATION_BEARER_PATTERN =
+  /\b(Authorization\s*:\s*Bearer\s+)([^\s,;]+)/gi;
+const PRIVATE_KEY_BLOCK_PATTERN =
+  /-----BEGIN [^-]*PRIVATE KEY-----[\s\S]*?-----END [^-]*PRIVATE KEY-----/g;
+const WELL_KNOWN_SECRET_PATTERNS = [
+  /\bsk-(?:live|proj|test|prod)?[A-Za-z0-9_-]{8,}\b/g,
+  /\bgh[oprsu]_[A-Za-z0-9]{12,}\b/g,
+  /\bgithub_pat_[A-Za-z0-9_]{20,}\b/g,
+  /\bAKIA[0-9A-Z]{16}\b/g,
+  /\bAIza[0-9A-Za-z\-_]{20,}\b/g,
+];
+const WINDOWS_ABSOLUTE_PATH_PATTERN = /[A-Za-z]:[\\/][^\s"'`<>|]+/g;
+const POSIX_ABSOLUTE_PATH_PATTERN =
+  /(?:^|(?<=[\s([{\n]))(\/[^\s"'`<>|]+(?:\/[^\s"'`<>|]+)*)/g;
 
 async function readControlRoomData(options = {}) {
   const generatedAt = new Date().toISOString();
@@ -30,27 +46,35 @@ async function readControlRoomData(options = {}) {
   }
 
   const rootPath = resolvedRoot.path;
+  const sanitizeText = (value) => sanitizePayloadText(value, rootPath);
   const stateRoot = path.join(rootPath, "state");
   const eventsRoot = path.join(rootPath, "events");
   const reviewsRoot = path.join(rootPath, "reviews");
   const runsRoot = path.join(rootPath, "runs");
 
-  const stateRecords = await readStateRecords(stateRoot);
+  const stateRecords = await readStateRecords(stateRoot, sanitizeText);
   const tasks = [];
 
   for (const stateRecord of stateRecords) {
-    const recentEvents = await readEvents(eventsRoot, stateRecord.project, stateRecord.task);
+    const recentEvents = await readEvents(
+      eventsRoot,
+      stateRecord.project,
+      stateRecord.task,
+      sanitizeText,
+    );
     const latestReview = await readLatestMarkdownPreview(
       reviewsRoot,
       stateRecord.project,
       stateRecord.task,
       previewLength,
+      sanitizeText,
     );
     const latestRun = await readLatestMarkdownPreview(
       runsRoot,
       stateRecord.project,
       stateRecord.task,
       previewLength,
+      sanitizeText,
     );
     const latestEvent = recentEvents[0] ?? null;
 
@@ -136,7 +160,7 @@ async function resolveMyOfficeRoot(myofficeRoot) {
   return { ok: true, path: absoluteRoot };
 }
 
-async function readStateRecords(stateRoot) {
+async function readStateRecords(stateRoot, sanitizeText) {
   const projectNames = await readDirectoryNames(stateRoot);
   const stateRecords = [];
 
@@ -157,27 +181,22 @@ async function readStateRecords(stateRoot) {
         continue;
       }
 
-      const parsed = await readJsonFile(filePath);
-      if (!isPlainObject(parsed)) {
-        continue;
+      const normalizedRecord = normalizeStateRecord(
+        await readJsonFile(filePath),
+        projectName,
+        path.basename(fileName, ".json"),
+        sanitizeText,
+      );
+      if (normalizedRecord) {
+        stateRecords.push(normalizedRecord);
       }
-
-      stateRecords.push({
-        project: projectName,
-        task: path.basename(fileName, ".json"),
-        status: normalizeString(parsed.status, "UNKNOWN"),
-        coderRound: normalizeRound(parsed.coder_round),
-        reviewRound: normalizeRound(parsed.review_round),
-        message: normalizeString(parsed.message, ""),
-        updatedAt: normalizeTimestamp(parsed.updated_at),
-      });
     }
   }
 
   return stateRecords;
 }
 
-async function readEvents(eventsRoot, projectName, taskName) {
+async function readEvents(eventsRoot, projectName, taskName, sanitizeText) {
   const filePath = path.join(eventsRoot, projectName, `${taskName}.jsonl`);
   if (!(await isSafeFile(filePath))) {
     return [];
@@ -193,19 +212,20 @@ async function readEvents(eventsRoot, projectName, taskName) {
     .map((line) => line.trim())
     .filter(Boolean)
     .map((line) => safelyParseJson(line))
-    .filter(isPlainObject)
-    .map((parsed) => ({
-      time: normalizeTimestamp(parsed.time),
-      type: normalizeString(parsed.type, "UNKNOWN"),
-      message: normalizeString(parsed.message, ""),
-    }))
-    .filter((event) => event.time || event.type || event.message);
+    .map((parsed) => normalizeEventRecord(parsed, sanitizeText))
+    .filter(Boolean);
 
   events.sort(compareEventsByTimeDesc);
   return events;
 }
 
-async function readLatestMarkdownPreview(rootDir, projectName, taskName, previewLength) {
+async function readLatestMarkdownPreview(
+  rootDir,
+  projectName,
+  taskName,
+  previewLength,
+  sanitizeText,
+) {
   const taskDir = path.join(rootDir, projectName, taskName);
   if (!(await isSafeDirectory(taskDir))) {
     return null;
@@ -241,7 +261,7 @@ async function readLatestMarkdownPreview(rootDir, projectName, taskName, preview
     return {
       label: markdownFile.fileName,
       updatedAt: markdownFile.updatedAt,
-      preview: createPreview(rawContent, previewLength),
+      preview: createPreview(sanitizeText(rawContent), previewLength),
     };
   }
 
@@ -317,9 +337,57 @@ function isPlainObject(value) {
   return value !== null && typeof value === "object" && !Array.isArray(value);
 }
 
+function normalizeStateRecord(parsed, projectName, taskName, sanitizeText) {
+  if (!isPlainObject(parsed)) {
+    return null;
+  }
+
+  const status = normalizeRequiredString(parsed.status);
+  if (!status) {
+    return null;
+  }
+
+  return {
+    project: projectName,
+    task: taskName,
+    status,
+    coderRound: normalizeRound(parsed.coder_round),
+    reviewRound: normalizeRound(parsed.review_round),
+    message: sanitizeText(normalizeString(parsed.message, "")),
+    updatedAt: normalizeTimestamp(parsed.updated_at),
+  };
+}
+
+function normalizeEventRecord(parsed, sanitizeText) {
+  if (!isPlainObject(parsed)) {
+    return null;
+  }
+
+  const time = normalizeTimestamp(parsed.time);
+  const type = normalizeRequiredString(parsed.type);
+  if (!time || !type) {
+    return null;
+  }
+
+  return {
+    time,
+    type,
+    message: sanitizeText(normalizeString(parsed.message, "")),
+  };
+}
+
 function normalizeRound(value) {
   const asNumber = Number.parseInt(String(value ?? ""), 10);
   return Number.isNaN(asNumber) || asNumber < 0 ? 0 : asNumber;
+}
+
+function normalizeRequiredString(value) {
+  if (typeof value !== "string") {
+    return null;
+  }
+
+  const normalized = value.trim();
+  return normalized === "" ? null : normalized;
 }
 
 function normalizeString(value, fallback) {
@@ -401,6 +469,116 @@ function toEpoch(value) {
 
   const epoch = Date.parse(value);
   return Number.isNaN(epoch) ? 0 : epoch;
+}
+
+function sanitizePayloadText(value, rootPath) {
+  if (typeof value !== "string" || value === "") {
+    return "";
+  }
+
+  let sanitized = value;
+  sanitized = sanitized.replace(
+    PRIVATE_KEY_BLOCK_PATTERN,
+    "[REDACTED_PRIVATE_KEY]",
+  );
+  sanitized = sanitized.replace(
+    AUTHORIZATION_BEARER_PATTERN,
+    "$1[REDACTED]",
+  );
+  sanitized = sanitized.replace(
+    SENSITIVE_ASSIGNMENT_PATTERN,
+    "$1$2[REDACTED]",
+  );
+
+  for (const pattern of WELL_KNOWN_SECRET_PATTERNS) {
+    sanitized = sanitized.replace(pattern, "[REDACTED]");
+  }
+
+  sanitized = sanitized.replace(
+    WINDOWS_ABSOLUTE_PATH_PATTERN,
+    (match) => sanitizeAbsolutePathMatch(match, rootPath),
+  );
+  sanitized = sanitized.replace(
+    POSIX_ABSOLUTE_PATH_PATTERN,
+    (_, candidate) => sanitizeAbsolutePathMatch(candidate, rootPath),
+  );
+
+  return sanitized;
+}
+
+function sanitizeAbsolutePathMatch(candidate, rootPath) {
+  const { value, trailing } = splitTrailingPunctuation(candidate);
+  const replacement = toSanitizedPathLabel(value, rootPath);
+  return replacement ? `${replacement}${trailing}` : candidate;
+}
+
+function splitTrailingPunctuation(value) {
+  const trailingMatch = value.match(/[.,;!?)]*$/);
+  const trailing = trailingMatch ? trailingMatch[0] : "";
+  if (!trailing) {
+    return { value, trailing: "" };
+  }
+
+  return {
+    value: value.slice(0, -trailing.length),
+    trailing,
+  };
+}
+
+function toSanitizedPathLabel(candidate, rootPath) {
+  const style = detectPathStyle(candidate);
+  if (!style) {
+    return null;
+  }
+
+  const pathApi = style === "win32" ? path.win32 : path.posix;
+  const normalizedCandidate = normalizeAbsolutePath(candidate, style);
+  const normalizedRoot = normalizeAbsolutePath(rootPath, style);
+  if (!normalizedCandidate) {
+    return null;
+  }
+
+  if (normalizedRoot) {
+    const relativePath = pathApi.relative(normalizedRoot, normalizedCandidate);
+    if (relativePath === "") {
+      return "MYOFFICE_ROOT";
+    }
+
+    if (relativePath && !relativePath.startsWith("..") && !pathApi.isAbsolute(relativePath)) {
+      const separator = style === "win32" ? "\\" : "/";
+      return `MYOFFICE_ROOT${separator}${relativePath}`;
+    }
+  }
+
+  return "[REDACTED_PATH]";
+}
+
+function detectPathStyle(value) {
+  if (/^[A-Za-z]:[\\/]/.test(value)) {
+    return "win32";
+  }
+
+  if (value.startsWith("/")) {
+    return "posix";
+  }
+
+  return null;
+}
+
+function normalizeAbsolutePath(value, style) {
+  if (style === "win32") {
+    if (!/^[A-Za-z]:[\\/]/.test(value)) {
+      return null;
+    }
+
+    return path.win32.normalize(value.replace(/\//g, "\\"));
+  }
+
+  if (!value.startsWith("/")) {
+    return null;
+  }
+
+  return path.posix.normalize(value);
 }
 
 function uniqueSorted(values) {

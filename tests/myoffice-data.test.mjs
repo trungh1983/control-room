@@ -238,37 +238,174 @@ test("sorts tasks and reports updatedAt from state/events instead of markdown fi
   assert.equal(data.tasks[1].updatedAt, "2026-07-02T09:30:00.000Z");
 });
 
+test("redacts secrets and sensitive absolute paths from payload fields", async (t) => {
+  const { readControlRoomData } = await loadDataModule();
+  const tempRoot = await mkdtemp(path.join(os.tmpdir(), "control-room-redaction-"));
+  const outsideRoot = await mkdtemp(path.join(os.tmpdir(), "control-room-sensitive-"));
+
+  t.after(async () => {
+    await rm(tempRoot, { force: true, recursive: true });
+    await rm(outsideRoot, { force: true, recursive: true });
+  });
+
+  const internalLogPath = path.join(tempRoot, "runs", "project-alpha", "task-secret", "coder-round-1.md");
+  const outsidePath = path.join(outsideRoot, "secret.env");
+
+  await writeTaskFixture(tempRoot, {
+    project: "project-alpha",
+    task: "task-secret",
+    status: "CODING",
+    updatedAt: "2026-07-02T11:00:00.000Z",
+    stateMessage: `Loaded OPENAI_API_KEY=sk-live-1234567890 from ${outsidePath} and ${internalLogPath}.`,
+    events: [
+      {
+        time: "2026-07-02T11:30:00.000Z",
+        type: "CODER_FIX_FINISHED",
+        message: `Authorization: Bearer ghp_abcdefghijklmnopqrstuvwxyz from ${outsidePath}`,
+      },
+    ],
+    reviewFiles: [
+      {
+        name: "review-round-1.md",
+        content: `# Review round 1\n\npassword=hunter2\n\nSee ${outsidePath}\n\nInternal log ${internalLogPath}`,
+      },
+    ],
+    runFiles: [
+      {
+        name: "coder-round-1.md",
+        content: `# Coder round 1\n\napi_key: super-secret-token\n\nSaved to ${outsidePath}\n\nLocal file ${internalLogPath}`,
+      },
+    ],
+  });
+
+  const data = await readControlRoomData({ myofficeRoot: tempRoot });
+  const [task] = data.tasks;
+  const serialized = JSON.stringify(data);
+
+  assert.equal(serialized.includes("sk-live-1234567890"), false);
+  assert.equal(serialized.includes("ghp_abcdefghijklmnopqrstuvwxyz"), false);
+  assert.equal(serialized.includes("hunter2"), false);
+  assert.equal(serialized.includes("super-secret-token"), false);
+  assert.equal(serialized.includes(outsidePath), false);
+  assert.equal(serialized.includes(tempRoot), false);
+  assert.match(task.latestMessage, /REDACTED/i);
+  assert.match(task.latestEvent.message, /REDACTED/i);
+  assert.match(task.latestReview.preview, /REDACTED/i);
+  assert.match(task.latestRun.preview, /REDACTED/i);
+});
+
+test("skips parseable state and event records that are missing required fields", async (t) => {
+  const { readControlRoomData } = await loadDataModule();
+  const tempRoot = await mkdtemp(path.join(os.tmpdir(), "control-room-schema-"));
+
+  t.after(async () => {
+    await rm(tempRoot, { force: true, recursive: true });
+  });
+
+  await writeTaskFixture(tempRoot, {
+    project: "project-alpha",
+    task: "task-valid",
+    status: "CODING",
+    updatedAt: "2026-07-02T12:00:00.000Z",
+    events: [
+      {
+        time: "2026-07-02T12:30:00.000Z",
+        type: "CODER_STARTED",
+        message: "Valid event.",
+      },
+    ],
+    eventLines: [
+      JSON.stringify({ time: "2026-07-02T12:20:00.000Z", message: "Missing type." }),
+      JSON.stringify({ type: "CODER_FIX_FINISHED", message: "Missing time." }),
+      JSON.stringify({ time: "not-a-date", type: "REVIEW_STARTED", message: "Invalid time." }),
+    ],
+  });
+
+  await writeTaskFixture(tempRoot, {
+    project: "project-alpha",
+    task: "task-missing-status",
+    status: "CODING",
+    updatedAt: "2026-07-02T11:00:00.000Z",
+    extraStateFields: {
+      status: undefined,
+      message: "This task should be ignored.",
+    },
+  });
+
+  const data = await readControlRoomData({ myofficeRoot: tempRoot });
+  const [task] = data.tasks;
+
+  assert.deepEqual(
+    data.tasks.map((entry) => entry.task),
+    ["task-valid"],
+  );
+  assert.deepEqual(
+    task.recentEvents.map((event) => event.type),
+    ["CODER_STARTED"],
+  );
+});
+
 async function writeTaskFixture(
   rootDir,
-  { project, task, status, updatedAt, events, reviewFiles = [] },
+  {
+    project,
+    task,
+    status,
+    updatedAt,
+    events = [],
+    eventLines = [],
+    reviewFiles = [],
+    runFiles = [],
+    stateMessage = `${task} status message`,
+    coderRound = 1,
+    reviewRound = 0,
+    extraStateFields = {},
+  },
 ) {
   const stateDir = path.join(rootDir, "state", project);
   const eventsDir = path.join(rootDir, "events", project);
   const reviewDir = path.join(rootDir, "reviews", project, task);
+  const runDir = path.join(rootDir, "runs", project, task);
 
   await mkdir(stateDir, { recursive: true });
   await mkdir(eventsDir, { recursive: true });
   await mkdir(reviewDir, { recursive: true });
+  await mkdir(runDir, { recursive: true });
 
+  const statePayload = {
+    status,
+    coder_round: coderRound,
+    review_round: reviewRound,
+    message: stateMessage,
+    updated_at: updatedAt,
+    ...extraStateFields,
+  };
+  if (statePayload.status === undefined) {
+    delete statePayload.status;
+  }
   await writeFile(
     path.join(stateDir, `${task}.json`),
-    JSON.stringify({
-      status,
-      coder_round: 1,
-      review_round: 0,
-      message: `${task} status message`,
-      updated_at: updatedAt,
-    }),
+    JSON.stringify(statePayload),
   );
 
   await writeFile(
     path.join(eventsDir, `${task}.jsonl`),
-    events.map((event) => JSON.stringify(event)).join("\n"),
+    [...events.map((event) => JSON.stringify(event)), ...eventLines].join("\n"),
   );
 
   for (const reviewFile of reviewFiles) {
     const reviewPath = path.join(reviewDir, reviewFile.name);
     await writeFile(reviewPath, reviewFile.content);
-    await utimes(reviewPath, new Date(reviewFile.mtime), new Date(reviewFile.mtime));
+    if (reviewFile.mtime) {
+      await utimes(reviewPath, new Date(reviewFile.mtime), new Date(reviewFile.mtime));
+    }
+  }
+
+  for (const runFile of runFiles) {
+    const runPath = path.join(runDir, runFile.name);
+    await writeFile(runPath, runFile.content);
+    if (runFile.mtime) {
+      await utimes(runPath, new Date(runFile.mtime), new Date(runFile.mtime));
+    }
   }
 }
